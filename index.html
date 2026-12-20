@@ -141,6 +141,7 @@
     transition:transform .08s,filter .15s;
   }
   .btn:active{transform:scale(.97)}
+  .btn[hidden]{display:none}
   .btn.pink{background:linear-gradient(180deg,#ff6aa9,#f51f74);color:#fff;box-shadow:0 10px 28px rgba(255,46,136,.35),inset 0 1px 0 rgba(255,255,255,.5)}
   .btn.ghost{
     background:rgba(10,18,40,.75);color:#dff4ff;border:1px solid rgba(143,216,255,.45);
@@ -371,6 +372,7 @@
         <div class="res-cell"><small>Coins earned</small><span class="v gold" id="resCoins">+0</span></div>
       </div>
       <div class="stack">
+        <button class="btn pink" id="continueBtn" hidden>CONTINUE (AD)</button>
         <button class="btn pulse" id="againBtn">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15c0 .8.9 1.3 1.6.9l12-7.5c.6-.4.6-1.4 0-1.8l-12-7.5C7.9 3.2 7 3.7 7 4.5z"/></svg>
           PLAY AGAIN
@@ -386,6 +388,7 @@
   <div id="toast"></div>
 </div>
 
+<script src="portal.js"></script>
 <script>
 (function(){
 "use strict";
@@ -654,13 +657,14 @@ function startRun(){
     perfect:0, good:0, miss:0, rawCoins:0, awarded:false, earned:0, newBest:false,
     lives:maxHearts(), heartsMax:maxHearts(),
     events:[], eventIndex:0, nextSpawnBeat:2, lastType:null, sameStreak:0,
-    speedLevel:0, overAt:-1, finished:false
+    speedLevel:0, overAt:-1, finished:false, continued:false
   };
   resetPlayerIdle();
   player.airDashReady=hasDouble();
   holding=false; activePointer=null; spaceHeld=false;
   state="playing";
   showScreen(null);
+  if(window.Portal) Portal.gameplay(true);
   updateHud(true);
   addFloater(playerX+W*0.18, H*0.34, "HOLD = DASH", "#22e6ff", 24);
   addFloater(playerX+W*0.18, H*0.34+34, "RELEASE = JUMP", "#ff7ab3", 24);
@@ -690,6 +694,10 @@ function endRun(title){
   $("resPerfect").textContent=run.perfect;
   $("resGoodMiss").textContent=run.good+" / "+run.miss;
   $("resCoins").textContent="+"+run.earned;
+  if(window.Portal) Portal.gameplay(false);
+  var canContinue = title==="RUN OVER" && !run.continued && !!(window.Portal && Portal.available());
+  $("continueBtn").hidden=!canContinue; $("continueBtn").disabled=false;
+  if(canContinue){ run.endedAt=performance.now()/1000; if(AC && AC.state==="running") AC.suspend(); }
   showScreen("results");
   if(title==="RUN OVER") sfx.over();
   burst(playerX, player.y, "#ffb02e", 26, 260);
@@ -697,6 +705,7 @@ function endRun(title){
 function pauseGame(){
   if(state!=="playing") return;
   state="paused";
+  if(window.Portal) Portal.gameplay(false);
   cancelHold();
   if(AC && AC.state==="running") AC.suspend();
   $("pauseStats").textContent="Score "+Math.floor(run.score).toLocaleString()+" · Combo ×"+run.combo+" · "+run.lives+" hearts left";
@@ -706,6 +715,31 @@ function resumeGame(){
   if(state!=="paused") return;
   state="playing"; showScreen(null);
   if(AC && AC.state==="suspended") AC.resume();
+  if(window.Portal) Portal.gameplay(true);
+}
+/* CrazyGames only: opt-in rewarded ad continues a lost run once, with one heart. The coins the end of the run awarded
+   are taken back, so the whole run is awarded once when it really ends; best is a max, so it can't count twice.
+   The run's clock (the AudioContext) is suspended while the offer is up, so nothing moves meanwhile. */
+function thaw(){ if(AC && AC.state==="suspended") AC.resume(); }
+function continueRun(){
+  var r=run, b=$("continueBtn");
+  if(state!=="results" || !r || r.continued || !window.Portal || !Portal.available()) return;
+  b.disabled=true;
+  Portal.rewarded().then(function(ok){
+    if(run!==r || state!=="results") return;
+    b.hidden=true;
+    if(!ok){ thaw(); return; }
+    if(r.awarded){ save.coins=Math.max(0,save.coins-r.earned); persist(); }
+    r.awarded=false; r.finished=false; r.continued=true; r.newBest=false;
+    r.lives=1; r.overAt=-1; player.dead=false;
+    if(!AC) r.startTime+=performance.now()/1000-r.endedAt;
+    thaw();
+    var t=gameTime(), bf=beatFloat();
+    player.invulnUntil=t+2;
+    r.events.forEach(function(ev){ if(!ev.judged && ev.arrivalBeat<=bf+2){ ev.judged=true; ev.result="skip"; } });
+    holding=false; state="playing"; showScreen(null);
+    Portal.gameplay(true); updateHud(true);
+  });
 }
 
 /* ============================== SHOP ============================== */
@@ -755,6 +789,7 @@ function buyUpgrade(id){
   toast(u.name+" upgraded to level "+(lv+1)+"!");
 }
 function openShop(from){
+  if(from==="results") $("continueBtn").hidden=true; /* leaving the results screen gives up the continue */
   initAudio();
   shopReturn=from;
   state="shop";
@@ -876,8 +911,9 @@ on("restartBtn",function(){ awardRun(); if(AC&&AC.state==="suspended")AC.resume(
 on("quitBtn",function(){ if(AC&&AC.state==="suspended")AC.resume(); endRun("RUN ENDED"); });
 on("shopBackBtn",closeShop);
 on("againBtn",function(){ vibrate(15); startRun(); });
+on("continueBtn",continueRun);
 on("resShopBtn",function(){ openShop("results"); });
-on("resMenuBtn",function(){ sfx.click(); goTitle(); });
+on("resMenuBtn",function(){ thaw(); sfx.click(); goTitle(); });
 function toggleMute(){ initAudio(); setMuted(!save.muted); if(!save.muted) sfx.click(); }
 on("muteBtn",toggleMute);
 on("titleMuteBtn",toggleMute);
@@ -1448,6 +1484,10 @@ setMuted(save.muted);
 refreshTitle();
 showScreen("title");
 requestAnimationFrame(frame);
+if(window.Portal) Portal.loadingFinished();
+/* test hook (tests/portal-check.cjs) */
+window.__RBR_TEST__={ get run(){ return run; }, get save(){ return save; }, get state(){ return state; }, get ac(){ return AC ? AC.state : null; },
+  die:function(){ if(!run || state!=="playing") return; run.lives=0; run.overAt=gameTime()+0.2; player.dead=true; cancelHold(); } };
 })();
 </script>
 </body>
