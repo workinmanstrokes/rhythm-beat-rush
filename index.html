@@ -288,10 +288,12 @@
         <div class="stat-chip"><div><small>Best score</small><span class="v" id="titleBest">0</span></div></div>
         <div class="stat-chip" id="titleCoins"></div>
       </div>
+      <div id="loopkit-title"></div>
       <button class="btn pulse" id="startBtn">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15c0 .8.9 1.3 1.6.9l12-7.5c.6-.4.6-1.4 0-1.8l-12-7.5C7.9 3.2 7 3.7 7 4.5z"/></svg>
         TAP TO START
       </button>
+      <button class="btn" id="dailyBtn">📅 DAILY TRACK — same gates for everyone today</button>
       <div class="btn-row">
         <button class="btn ghost" id="titleShopBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>
@@ -365,6 +367,7 @@
       <div class="new-best" id="newBest">★ NEW BEST ★</div>
       <div class="res-score" id="resScore">0</div>
       <p class="screen-sub" id="resBestLine" style="margin-top:4px">Best 0</p>
+      <p class="screen-sub" id="loopkitRes" style="margin-top:2px;color:#ffe9a8;font-weight:700"></p>
       <div class="res-grid">
         <div class="res-cell"><small>Max combo</small><span class="v cyan" id="resCombo">×0</span></div>
         <div class="res-cell"><small>Perfects</small><span class="v" id="resPerfect">0</span></div>
@@ -388,6 +391,162 @@
   <div id="toast"></div>
 </div>
 
+<script>
+/* Arcade Loop Kit v1 — original shared snippet for Mike's Arcade.
+   Daily seed from local date, play streak, personal best, true-gap
+   near-miss text, one-tap retry helper. localStorage only, namespaced
+   per game: loopkit.<slug>.v1 — never touches a game's own save keys.
+   Embed inline in single-file games; this file is the canonical copy. */
+(function (global) {
+  'use strict';
+
+  function dateKey(d) {
+    var t = d ? new Date(d) : new Date();
+    return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') +
+      '-' + String(t.getDate()).padStart(2, '0');
+  }
+  function shiftKey(key, days) {
+    var p = key.split('-');
+    var t = new Date(+p[0], +p[1] - 1, +p[2] + days);
+    return dateKey(t);
+  }
+  /* FNV-1a hash of slug + date -> stable 32-bit daily seed. */
+  function hashSeed(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
+  function mulberry32(seed) {
+    var t = seed >>> 0;
+    return function () {
+      t += 0x6D2B79F5;
+      var r = Math.imul(t ^ (t >>> 15), 1 | t);
+      r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function create(slug, opts) {
+    opts = opts || {};
+    var unit = opts.unit || 'points';
+    var key = 'loopkit.' + slug + '.v1';
+    var store = opts.storage || null;
+    if (!store) { try { store = global.localStorage; } catch (e) { store = null; } }
+    var mem = null;
+
+    function load() {
+      if (mem) return mem;
+      var s = null;
+      try { var raw = store && store.getItem(key); if (raw) s = JSON.parse(raw); } catch (e) {}
+      if (!s || typeof s !== 'object') {
+        s = { best: 0, streak: 0, bestStreak: 0, lastDay: '', plays: 0, dailyBest: {} };
+        /* one-time migration seed from the game's existing save */
+        if (opts.migrate) {
+          try {
+            var m = opts.migrate() || {};
+            if (m.best > 0) s.best = m.best;
+            if (m.streak > 0) { s.streak = m.streak; s.bestStreak = m.streak; }
+            if (m.lastDay) s.lastDay = m.lastDay;
+          } catch (e) {}
+        }
+      }
+      if (!s.dailyBest) s.dailyBest = {};
+      mem = s;
+      return s;
+    }
+    function save() {
+      try { if (store) store.setItem(key, JSON.stringify(mem)); } catch (e) {}
+    }
+    function today() { return dateKey(opts.now ? opts.now() : null); }
+    /* Streak shown before playing today: yesterday's streak still counts
+       as alive; anything older has lapsed to 0. */
+    function liveStreak(s) {
+      var t = today();
+      if (s.lastDay === t || s.lastDay === shiftKey(t, -1)) return s.streak;
+      return 0;
+    }
+
+    var api = {
+      slug: slug,
+      dateKey: dateKey,
+      today: today,
+      dailySeed: function (d) { return hashSeed(slug + ':' + (d ? dateKey(d) : today())); },
+      dailyRng: function (d) { return mulberry32(api.dailySeed(d)); },
+      rng: mulberry32,
+      getState: function () {
+        var s = load();
+        return { best: s.best, streak: liveStreak(s), bestStreak: s.bestStreak,
+          lastDay: s.lastDay, plays: s.plays, playedToday: s.lastDay === today(),
+          dailyBest: s.dailyBest[today()] || 0 };
+      },
+      /* Record a finished run. Returns true-gap facts for the results UI. */
+      recordResult: function (score, ropts) {
+        ropts = ropts || {};
+        score = Math.max(0, Math.floor(+score || 0));
+        var s = load(), t = today(), prevBest = s.best;
+        var firstToday = s.lastDay !== t;
+        if (firstToday) {
+          s.streak = (s.lastDay === shiftKey(t, -1)) ? s.streak + 1 : 1;
+          s.lastDay = t;
+          if (s.streak > s.bestStreak) s.bestStreak = s.streak;
+        }
+        s.plays++;
+        var isBest = score > prevBest;
+        if (isBest) s.best = score;
+        if (ropts.daily && score > (s.dailyBest[t] || 0)) s.dailyBest[t] = score;
+        /* keep only the last 14 daily entries */
+        var days = Object.keys(s.dailyBest).sort();
+        while (days.length > 14) delete s.dailyBest[days.shift()];
+        save();
+        return { score: score, prevBest: prevBest, best: s.best, isBest: isBest,
+          gap: prevBest - score, streak: s.streak, firstToday: firstToday,
+          nearMiss: api.nearMissText(score, prevBest) };
+      },
+      nearMissText: function (score, prevBest) {
+        score = Math.floor(+score || 0); prevBest = Math.floor(+prevBest || 0);
+        if (prevBest <= 0) return score > 0
+          ? 'First score on the board: ' + score + ' ' + unit + '.'
+          : 'No score yet — the board is wide open.';
+        if (score > prevBest) return 'New personal best — beat your old ' +
+          prevBest + ' by ' + (score - prevBest) + ' ' + unit + '!';
+        if (score === prevBest) return 'Dead even with your best of ' + prevBest + ' ' + unit + '.';
+        return (prevBest - score) + ' ' + unit + ' short of your best (' + prevBest + ').';
+      },
+      /* Visible one-line status for title/results screens. */
+      statusText: function () {
+        var st = api.getState();
+        return '📅 Daily ' + today().slice(5) + ' · 🔥 ' + st.streak +
+          '-day streak · Best: ' + st.best + ' ' + unit +
+          (st.playedToday ? ' · daily played ✓' : '');
+      },
+      mountBar: function (el, extra) {
+        if (!el || typeof document === 'undefined') return null;
+        var bar = document.createElement('div');
+        bar.className = 'loopkit-bar';
+        bar.setAttribute('role', 'status');
+        bar.style.cssText = 'box-sizing:border-box;max-width:100%;margin:8px auto;' +
+          'padding:10px 12px;min-height:44px;display:flex;align-items:center;' +
+          'justify-content:center;text-align:center;font:700 14px/1.35 system-ui,sans-serif;' +
+          'color:#ffe9a8;background:rgba(20,16,8,.72);border:1px solid rgba(255,201,60,.55);' +
+          'border-radius:12px;overflow-wrap:anywhere';
+        bar.textContent = api.statusText() + (extra ? ' · ' + extra : '');
+        el.appendChild(bar);
+        return bar;
+      },
+      refreshBar: function (bar, extra) {
+        if (bar) bar.textContent = api.statusText() + (extra ? ' · ' + extra : '');
+      }
+    };
+    return api;
+  }
+
+  global.LoopKit = { create: create, dateKey: dateKey, hashSeed: hashSeed, mulberry32: mulberry32 };
+  if (typeof module !== 'undefined' && module.exports) module.exports = global.LoopKit;
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
 <script src="portal.js"></script>
 <script>
 (function(){
@@ -408,6 +567,9 @@ try{
   }
 }catch(e){}
 function persist(){ try{ localStorage.setItem(SAVE_KEY, JSON.stringify(save)); }catch(e){} }
+var LK = window.LoopKit ? LoopKit.create("rhythm-beat-rush",{unit:"points",migrate:function(){return{best:save.best||0};}}) : null;
+var lkTitleBar=null;
+function lkRefreshTitle(){ var host=$("loopkit-title"); if(!LK||!host) return; if(!lkTitleBar) lkTitleBar=LK.mountBar(host); else LK.refreshBar(lkTitleBar); }
 
 /* ============================== UPGRADES ============================== */
 var UPGRADES = [
@@ -629,6 +791,7 @@ function showScreen(name){
   hud.classList.toggle("on", name===null);
 }
 function refreshTitle(){
+  lkRefreshTitle();
   $("titleBest").textContent=save.best.toLocaleString();
   $("titleCoins").innerHTML=COIN_SVG+'<div><small>Beat coins</small><span class="v">'+save.coins.toLocaleString()+'</span></div>';
 }
@@ -642,7 +805,7 @@ function resetPlayerIdle(){
   player.dead=false; player.tilt=0; particles=[]; floaters=[]; afterimages=[];
 }
 
-function startRun(){
+function startRun(daily){
   initAudio();
   awardRun(); /* bank any previous run before replacing it */
   var startAt = AC ? AC.currentTime+0.16 : performance.now()/1000+0.05;
@@ -657,7 +820,8 @@ function startRun(){
     perfect:0, good:0, miss:0, rawCoins:0, awarded:false, earned:0, newBest:false,
     lives:maxHearts(), heartsMax:maxHearts(),
     events:[], eventIndex:0, nextSpawnBeat:2, lastType:null, sameStreak:0,
-    speedLevel:0, overAt:-1, finished:false, continued:false
+    speedLevel:0, overAt:-1, finished:false, continued:false,
+    daily:!!daily, rng:(daily&&LK)?LK.dailyRng():null, loopRecorded:false
   };
   resetPlayerIdle();
   player.airDashReady=hasDouble();
@@ -690,6 +854,7 @@ function endRun(title){
   $("newBest").classList.toggle("on", !!run.newBest);
   $("resScore").textContent=Math.floor(run.score).toLocaleString();
   $("resBestLine").textContent="Best "+save.best.toLocaleString()+" · Balance "+save.coins.toLocaleString()+" coins";
+  if(LK && !run.loopRecorded){ run.loopRecorded=true; var lr=LK.recordResult(Math.floor(run.score),{daily:run.daily}); $("loopkitRes").textContent=(run.daily?"📅 Daily track · ":"")+lr.nearMiss+" 🔥 "+lr.streak+"-day streak."; }
   $("resCombo").textContent="×"+run.maxCombo;
   $("resPerfect").textContent=run.perfect;
   $("resGoodMiss").textContent=run.good+" / "+run.miss;
@@ -730,7 +895,7 @@ function continueRun(){
     b.hidden=true;
     if(!ok){ thaw(); return; }
     if(r.awarded){ save.coins=Math.max(0,save.coins-r.earned); persist(); }
-    r.awarded=false; r.finished=false; r.continued=true; r.newBest=false;
+    r.awarded=false; r.finished=false; r.continued=true; r.newBest=false; r.loopRecorded=false;
     r.lives=1; r.overAt=-1; player.dead=false;
     if(!AC) r.startTime+=performance.now()/1000-r.endedAt;
     thaw();
@@ -900,7 +1065,8 @@ window.addEventListener("blur",function(){ pauseGame(); });
 
 /* buttons */
 function on(id,fn){ $(id).addEventListener("click",function(e){ e.stopPropagation(); fn(); }); }
-on("startBtn",function(){ vibrate(15); startRun(); });
+on("startBtn",function(){ vibrate(15); startRun(false); });
+on("dailyBtn",function(){ vibrate(15); startRun(true); });
 on("titleShopBtn",function(){ openShop("title"); });
 on("howBtn",function(){ initAudio(); sfx.click(); state="how"; showScreen("how"); });
 on("howBackBtn",function(){ sfx.click(); state="title"; showScreen("title"); });
@@ -910,7 +1076,7 @@ on("pauseShopBtn",function(){ openShop("pause"); });
 on("restartBtn",function(){ awardRun(); if(AC&&AC.state==="suspended")AC.resume(); startRun(); });
 on("quitBtn",function(){ if(AC&&AC.state==="suspended")AC.resume(); endRun("RUN ENDED"); });
 on("shopBackBtn",closeShop);
-on("againBtn",function(){ vibrate(15); startRun(); });
+on("againBtn",function(){ vibrate(15); startRun(!!(run&&run.daily)); });
 on("continueBtn",continueRun);
 on("resShopBtn",function(){ openShop("results"); });
 on("resMenuBtn",function(){ thaw(); sfx.click(); goTitle(); });
@@ -950,7 +1116,8 @@ function chooseType(){
   var idx=run.eventIndex;
   if(idx<4) return idx%2===0?"gate":"spike";
   if(run.sameStreak>=2) return run.lastType==="gate"?"spike":"gate";
-  return Math.random()<0.52?"gate":"spike";
+  var roll=(run&&run.rng)?run.rng():Math.random();
+  return roll<0.52?"gate":"spike";
 }
 function spawnEvent(arrivalBeat){
   var type=chooseType();
@@ -960,7 +1127,7 @@ function spawnEvent(arrivalBeat){
   run.events.push({
     type:type, x:playerX+dist, arrivalBeat:arrivalBeat,
     crossed:false, judged:false, crossT:0, result:null, fade:1,
-    snapDash:false, snapBottom:0, snapJumpStart:-9, seed:Math.random()*10
+    snapDash:false, snapBottom:0, snapJumpStart:-9, seed:((run&&run.rng)?run.rng():Math.random())*10
   });
 }
 function updateSpawning(){
@@ -1487,6 +1654,7 @@ requestAnimationFrame(frame);
 if(window.Portal) Portal.loadingFinished();
 /* test hook (tests/portal-check.cjs) */
 window.__RBR_TEST__={ get run(){ return run; }, get save(){ return save; }, get state(){ return state; }, get ac(){ return AC ? AC.state : null; },
+  loopKit:LK, startRun:startRun,
   die:function(){ if(!run || state!=="playing") return; run.lives=0; run.overAt=gameTime()+0.2; player.dead=true; cancelHold(); } };
 })();
 </script>
